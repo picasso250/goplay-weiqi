@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>围棋 (自对弈) — JS + Canvas</title>
+  <style>
+    :root {
+      --bg: #111;
+      --panel: #1b1b1b;
+      --text: #eaeaea;
+      --muted: #9aa0a6;
+      --accent: #4f46e5;
+      --grid: #2b2b2b;
+      --wood1: #caa467; /* 桌布木色 */
+      --wood2: #b88a4a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial;
+      display: grid; grid-template-columns: 320px 1fr; min-height: 100vh;
+    }
+    aside {
+      padding: 20px; background: var(--panel); border-right: 1px solid #222; display:flex; flex-direction:column; gap:16px;
+    }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap: wrap; }
+    button, select {
+      appearance: none; border: 1px solid #333; background: #202020; color: var(--text);
+      padding: 8px 12px; border-radius: 12px; cursor: pointer; font-weight: 600;
+    }
+    button:hover { background:#252525; }
+    button.primary { background: var(--accent); border-color: var(--accent); }
+    button.primary:hover { filter: brightness(1.05); }
+    .stat { display:grid; grid-template-columns: 1fr auto; gap:8px; align-items:center; }
+    .pill { padding: 6px 10px; border-radius: 999px; background:#222; border:1px solid #2a2a2a; font-variant-numeric: tabular-nums; }
+    .legend { display:flex; gap:10px; align-items:center; }
+    .stone { width:16px; height:16px; border-radius:50%; border:1px solid #0006; }
+    .stone.black { background:#101010; box-shadow: inset 0 1px 0 #ffffff22; }
+    .stone.white { background:#e9e9e9; box-shadow: inset 0 1px 0 #00000022; border-color:#0003; }
+    main { display:grid; place-items:center; padding: 18px; }
+    #wrap { width: min(96vmin, 1100px); aspect-ratio: 1/1; position: relative; }
+    canvas { width: 100%; height: 100%; display:block; border-radius: 14px; box-shadow: 0 10px 30px #0008; background: linear-gradient(145deg, var(--wood1), var(--wood2)); }
+    .toast { position:absolute; left:50%; top:14px; transform:translateX(-50%); background:#000c; color:#fff; padding:8px 12px; border-radius:10px; font-size:13px; border:1px solid #ffffff10; backdrop-filter: blur(4px); opacity:0; transition: opacity .25s ease; pointer-events:none; }
+    .toast.show { opacity:1; }
+    footer { font-size:12px; color: var(--muted); margin-top: auto; }
+    .kbd { padding: 2px 6px; border: 1px solid #333; border-bottom-width: 2px; border-radius: 6px; background: #1d1d1d; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>围棋 · 自己和自己下</h1>
+      <div class="legend">
+        <span class="stone black"></span> 黑先
+        <span class="stone white"></span> 白后
+      </div>
+      <p class="muted">左键在交叉点落子；交替行棋。实现了提子、禁入自杀与简易劫禁（仅禁止回到上上手棋局）。</p>
+    </div>
+
+    <div class="stat"><span>棋盘尺寸</span>
+      <div class="row">
+        <select id="size">
+          <option value="9">9 路</option>
+          <option value="13">13 路</option>
+          <option value="19" selected>19 路</option>
+        </select>
+        <button id="new" title="新开一局">新局</button>
+      </div>
+    </div>
+
+    <div class="stat"><span>当前手</span> <span id="turn" class="pill">黑</span></div>
+    <div class="stat"><span>黑提子</span> <span id="capB" class="pill">0</span></div>
+    <div class="stat"><span>白提子</span> <span id="capW" class="pill">0</span></div>
+    <div class="row">
+      <button id="pass">停一手（Pass）</button>
+      <button id="undo">悔棋</button>
+      <button id="clear">清空</button>
+    </div>
+    <small class="muted">双 <span class="kbd">Pass</span> 视为终局（本示例不自动点目）。</small>
+
+    <footer>
+      <div>操作：单击落子 · <span class="kbd">U</span> 悔棋 · <span class="kbd">P</span> Pass · <span class="kbd">N</span> 新局</div>
+    </footer>
+  </aside>
+
+  <main>
+    <div id="wrap">
+      <canvas id="board" width="1200" height="1200"></canvas>
+      <div id="toast" class="toast"></div>
+    </div>
+  </main>
+
+  <script>
+    // ---------- 配置 ----------
+    const woodNoise = true; // 木纹噪点
+    const STAR_POINTS = {
+      9:  [[2,2],[6,2],[2,6],[6,6],[4,4]],
+      13: [[3,3],[9,3],[3,9],[9,9],[6,6]],
+      19: [[3,3],[9,3],[15,3],[3,9],[9,9],[15,9],[3,15],[9,15],[15,15]]
+    };
+
+    // ---------- 状态 ----------
+    let N = 19;               // 路数
+    let board = [];           // 0 空, 1 黑, 2 白
+    let turn = 1;             // 1 黑, 2 白
+    let captures = { 1:0, 2:0 };
+    let lastMove = null;      // {x,y}
+    let history = [];         // 保存棋盘哈希用于简易劫禁 & 悔棋
+    let passCount = 0;        // 连续 Pass 计数
+
+    // ---------- UI ----------
+    const canvas = document.getElementById('board');
+    const ctx = canvas.getContext('2d');
+    const wrap = document.getElementById('wrap');
+    const $turn = document.getElementById('turn');
+    const $capB = document.getElementById('capB');
+    const $capW = document.getElementById('capW');
+    const $size = document.getElementById('size');
+    const $pass = document.getElementById('pass');
+    const $undo = document.getElementById('undo');
+    const $clear = document.getElementById('clear');
+    const $new = document.getElementById('new');
+    const $toast = document.getElementById('toast');
+
+    // 根据容器大小保持像素分辨率
+    function resizeCanvas() {
+      const rect = wrap.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.width * dpr);
+      draw();
+    }
+    window.addEventListener('resize', resizeCanvas);
+
+    // ---------- 基础工具 ----------
+    const dirs = [ [1,0], [-1,0], [0,1], [0,-1] ];
+    function inBoard(x,y){ return x>=0 && x<N && y>=0 && y<N; }
+    function idx(x,y){ return y*N + x; }
+
+    function cloneBoard(src){ return src.slice(); }
+
+    function hashBoard(b){
+      // 简易哈希：转换为字符串；足够用于演示的劫禁
+      return b.join(',');
+    }
+
+    function showToast(msg){
+      $toast.textContent = msg; $toast.classList.add('show');
+      setTimeout(()=> $toast.classList.remove('show'), 1200);
+    }
+
+    // ---------- 棋盘逻辑 ----------
+    function newGame(size){
+      N = size || N;
+      board = new Array(N*N).fill(0);
+      turn = 1; captures[1]=0; captures[2]=0; lastMove=null; passCount=0;
+      history = [ hashBoard(board) ];
+      updatePanel();
+      draw();
+    }
+
+    function getNeighbors(x,y){
+      const out=[];
+      for(const [dx,dy] of dirs){
+        const nx=x+dx, ny=y+dy;
+        if(inBoard(nx,ny)) out.push([nx,ny]);
+      }
+      return out;
+    }
+
+    function floodGroup(x,y){
+      const color = board[idx(x,y)];
+      const stack=[[x,y]]; const group=new Set(); const libs=new Set();
+      while(stack.length){
+        const [cx,cy]=stack.pop();
+        const key = idx(cx,cy);
+        if(group.has(key)) continue; group.add(key);
+        for(const [nx,ny] of getNeighbors(cx,cy)){
+          const v = board[idx(nx,ny)];
+          if(v===0){ libs.add(idx(nx,ny)); }
+          else if(v===color){ stack.push([nx,ny]); }
+        }
+      }
+      return { group, libs };
+    }
+
+    function removeStones(setIdx){
+      let count=0; for(const k of setIdx){ if(board[k]!==0){ board[k]=0; count++; } }
+      return count;
+    }
+
+    function isSuicide(x,y,color){
+      // 临时落子
+      board[idx(x,y)]=color;
+      // 先看是否提走对方
+      let captured=0;
+      for(const [nx,ny] of getNeighbors(x,y)){
+        if(board[idx(nx,ny)]===3-color){
+          const {group, libs} = floodGroup(nx,ny);
+          if(libs.size===0) captured += group.size;
+        }
+      }
+      if(captured>0){ board[idx(x,y)]=0; return false; } // 打吃不算自杀
+
+      // 再看自身气
+      const {libs} = floodGroup(x,y);
+      board[idx(x,y)]=0;
+      return libs.size===0;
+    }
+
+    function tryPlay(x,y){
+      if(!inBoard(x,y)) return false;
+      if(board[idx(x,y)]!==0){ showToast('该点已有棋子'); return false; }
+
+      // 自杀禁入
+      if(isSuicide(x,y,turn)){ showToast('自杀禁入'); return false; }
+
+      // 模拟整步（含提子）检查简易劫禁
+      const snapshot = cloneBoard(board);
+      board[idx(x,y)] = turn;
+
+      // 提去对方无气之块
+      let totalCaptured = 0;
+      for(const [nx,ny] of getNeighbors(x,y)){
+        if(board[idx(nx,ny)]===3-turn){
+          const {group, libs} = floodGroup(nx,ny);
+          if(libs.size===0){ totalCaptured += removeStones(group); }
+        }
+      }
+
+      // 劫禁：禁止回到上上手局面（simple ko）
+      const newHash = hashBoard(board);
+      const prevPrevHash = history[history.length-2];
+      if(prevPrevHash && newHash===prevPrevHash){
+        // 还原标题面
+        for(let i=0;i<snapshot.length;i++) board[i]=snapshot[i];
+        showToast('劫禁（simple ko）');
+        return false;
+      }
+
+      // 合法，提交
+      if(totalCaptured>0) captures[turn]+=totalCaptured;
+      history.push(newHash);
+      lastMove = {x,y};
+      turn = 3 - turn; // 交换行棋方
+      passCount = 0;   // 有落子则清零
+      updatePanel();
+      draw();
+      return true;
+    }
+
+    function doPass(){
+      turn = 3 - turn; passCount++;
+      history.push(hashBoard(board));
+      updatePanel();
+      draw();
+      if(passCount>=2){ showToast('双方连续 Pass，终局（未自动点目）'); }
+    }
+
+    function undo(){
+      if(history.length<=1) return;
+      // 回退到上一个历史，注意我们未保存完整棋谱，只保存哈希。
+      // 为实现真正悔棋，需要保存每步前后的棋盘；这里简单保存一份快照栈。
+    }
+
+    // 为了正确悔棋，替换为真正的历史栈（棋盘快照）
+    let boardSnapshots = [];
+    function pushSnapshot(){ boardSnapshots.push(cloneBoard(board)); }
+    function popSnapshot(){ if(boardSnapshots.length){ board = boardSnapshots.pop(); return true; } return false; }
+
+    // 重新实现 tryPlay / pass 以保存快照
+    const _tryPlay = tryPlay; // 备份以便参考
+    function safePlay(x,y){
+      // 使用快照版
+      if(!inBoard(x,y)) return false;
+      if(board[idx(x,y)]!==0){ showToast('该点已有棋子'); return false; }
+      if(isSuicide(x,y,turn)){ showToast('自杀禁入'); return false; }
+
+      const before = cloneBoard(board); // 保存快照
+      // 提子逻辑
+      board[idx(x,y)] = turn;
+      let totalCaptured = 0;
+      for(const [nx,ny] of getNeighbors(x,y)){
+        if(board[idx(nx,ny)]===3-turn){
+          const {group, libs} = floodGroup(nx,ny);
+          if(libs.size===0){ totalCaptured += removeStones(group); }
+        }
+      }
+      const newHash = hashBoard(board);
+      const prevPrevHash = history[history.length-2];
+      if(prevPrevHash && newHash===prevPrevHash){
+        // 还原
+        board = before;
+        showToast('劫禁（simple ko）');
+        return false;
+      }
+
+      // 提交
+      boardSnapshots.push(before);
+      if(totalCaptured>0) captures[turn]+=totalCaptured;
+      history.push(newHash);
+      lastMove = {x,y};
+      turn = 3 - turn; passCount = 0;
+      updatePanel(); draw();
+      return true;
+    }
+
+    function safePass(){
+      boardSnapshots.push(cloneBoard(board));
+      turn = 3 - turn; passCount++;
+      history.push(hashBoard(board));
+      updatePanel(); draw();
+      if(passCount>=2){ showToast('双方连续 Pass，终局（未自动点目）'); }
+    }
+
+    function doUndo(){
+      if(!popSnapshot()) return;
+      // 撤销一步后，回合、历史、提子计数需要重建部分信息。
+      // 简化：仅回退棋盘与手番（不追踪每步提子变化）。
+      // 为保证统计一致性，这里采取“完全重演”方式从初局重放。
+      const savedBoard = cloneBoard(board);
+      const savedSnapshots = boardSnapshots.slice();
+      const savedHistory = history.slice();
+
+      // 读取初始设置
+      const size = N;
+      const record = replayRecord; // 取到当前完整棋谱
+
+      // 用棋谱重放到倒数第二手
+      loadRecord(record.slice(0, Math.max(0, record.length-1)));
+      draw();
+
+      // 丢弃保存的临时恢复变量
+      // （上面仅为保证操作可逆的防御性代码，实际情况立即被覆盖）
+    }
+
+    // --- 简洁可靠的悔棋实现（新的棋谱机制） ---
+    // 我们维护完整棋谱 record，每一步包含 {x,y,pass,player,capturesBefore}
+    let replayRecord = [];
+
+    function resetAll(size){
+      N = size || N;
+      board = new Array(N*N).fill(0);
+      turn = 1; captures[1]=0; captures[2]=0; lastMove=null; passCount=0;
+      history = [ hashBoard(board) ];
+      boardSnapshots = []; replayRecord = [];
+      updatePanel(); draw();
+    }
+
+    function playMove(x,y){
+      // 尝试下子（带记录）
+      if(!inBoard(x,y) || board[idx(x,y)]!==0) { showToast('不能落子'); return false; }
+      if(isSuicide(x,y,turn)){ showToast('自杀禁入'); return false; }
+
+      const before = cloneBoard(board);
+      const player = turn;
+      board[idx(x,y)] = player;
+      let totalCaptured = 0;
+      for(const [nx,ny] of getNeighbors(x,y)){
+        if(board[idx(nx,ny)]===3-player){
+          const {group, libs} = floodGroup(nx,ny);
+          if(libs.size===0){ totalCaptured += removeStones(group); }
+        }
+      }
+      const newHash = hashBoard(board);
+      const prevPrevHash = history[history.length-2];
+      if(prevPrevHash && newHash===prevPrevHash){
+        board = before; showToast('劫禁（simple ko）'); return false;
+      }
+
+      // 记录与提交
+      replayRecord.push({x,y,pass:false,player,capturesBefore:{...captures}});
+      history.push(newHash);
+      if(totalCaptured>0) captures[player]+=totalCaptured;
+      lastMove = {x,y};
+      turn = 3-player; passCount=0;
+      updatePanel(); draw();
+      return true;
+    }
+
+    function playPass(){
+      const player = turn;
+      replayRecord.push({pass:true, player, capturesBefore:{...captures}});
+      boardSnapshots.push(cloneBoard(board));
+      history.push(hashBoard(board));
+      turn = 3-player; passCount++;
+      updatePanel(); draw();
+      if(passCount>=2) showToast('双方连续 Pass，终局');
+    }
+
+    function undoOnce(){
+      if(replayRecord.length===0) return;
+      // 回退一步：重放整局到倒数第二手
+      const rec = replayRecord.slice(0, replayRecord.length-1);
+      loadRecord(rec);
+      showToast('悔棋');
+    }
+
+    function loadRecord(rec){
+      // 从空局开始重放
+      board = new Array(N*N).fill(0);
+      turn = 1; captures[1]=0; captures[2]=0; lastMove=null; passCount=0;
+      history = [ hashBoard(board) ];
+      replayRecord = [];
+      for(const step of rec){
+        if(step.pass){
+          replayRecord.push({pass:true, player:turn, capturesBefore:{...captures}});
+          history.push(hashBoard(board));
+          turn = 3-turn; passCount++;
+        } else {
+          const {x,y} = step; // 不重新检查合法性，假定来源记录始终合法
+          board[idx(x,y)] = turn;
+          // 提子
+          let totalCaptured = 0;
+          for(const [nx,ny] of getNeighbors(x,y)){
+            if(board[idx(nx,ny)]===3-turn){
+              const {group, libs} = floodGroup(nx,ny);
+              if(libs.size===0){ totalCaptured += removeStones(group); }
+            }
+          }
+          if(totalCaptured>0) captures[turn]+=totalCaptured;
+          history.push(hashBoard(board));
+          lastMove = {x,y};
+          turn = 3-turn; passCount=0;
+          replayRecord.push({x,y,pass:false,player:3-turn,capturesBefore:{...captures}});
+        }
+      }
+      updatePanel(); draw();
+    }
+
+    // ---------- 绘制 ----------
+    function draw(){
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0,0,W,H);
+
+      // 棋盘边距与网格
+      const margin = Math.round(W * 0.06);
+      const size = W - margin*2;
+      const cell = size / (N-1);
+      const left = margin, top = margin;
+
+      // 木纹背景（可选）
+      if(woodNoise){
+        const img = ctx.createImageData(W,H);
+        for(let i=0;i<img.data.length;i+=4){
+          const v = 200 + Math.random()*20;
+          img.data[i]=v; img.data[i+1]=v*0.9; img.data[i+2]=v*0.6; img.data[i+3]=8; // 透明噪声
+        }
+        ctx.putImageData(img,0,0);
+      }
+
+      // 木板阴影边框
+      ctx.save();
+      ctx.fillStyle = '#00000020';
+      ctx.fillRect(left-8, top-8, size+16, size+16);
+      ctx.restore();
+
+      // 网格
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = Math.max(1, Math.floor(W/500));
+      ctx.beginPath();
+      for(let i=0;i<N;i++){
+        const y = top + i*cell;
+        ctx.moveTo(left, y); ctx.lineTo(left+size, y);
+        const x = left + i*cell;
+        ctx.moveTo(x, top); ctx.lineTo(x, top+size);
+      }
+      ctx.stroke();
+
+      // 星位
+      const stars = STAR_POINTS[N]||[];
+      ctx.fillStyle = '#000';
+      for(const [sx,sy] of stars){
+        const x = left + sx*cell; const y = top + sy*cell;
+        ctx.beginPath(); ctx.arc(x,y, cell*0.12, 0, Math.PI*2); ctx.fill();
+      }
+
+      // 棋子
+      for(let y=0;y<N;y++){
+        for(let x=0;x<N;x++){
+          const v = board[idx(x,y)]; if(v===0) continue;
+          const cx = left + x*cell, cy = top + y*cell, r = cell*0.48;
+          const grad = ctx.createRadialGradient(cx - r*0.35, cy - r*0.35, r*0.2, cx, cy, r);
+          if(v===1){ grad.addColorStop(0,'#666'); grad.addColorStop(1,'#0a0a0a'); }
+          else { grad.addColorStop(0,'#fff'); grad.addColorStop(1,'#d0d0d0'); }
+          ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+          ctx.fillStyle = grad; ctx.fill();
+          ctx.strokeStyle = v===2 ? '#00000015' : '#00000040';
+          ctx.lineWidth = r*0.08; ctx.stroke();
+        }
+      }
+
+      // 上手标记
+      if(lastMove){
+        const {x,y} = lastMove; const cx = left + x*cell, cy = top + y*cell;
+        ctx.beginPath(); ctx.arc(cx,cy, cell*0.18, 0, Math.PI*2);
+        ctx.strokeStyle = '#ff4d00'; ctx.lineWidth = Math.max(2, cell*0.06); ctx.stroke();
+      }
+
+      // 坐标标注（边缘）
+      ctx.fillStyle = '#000';
+      ctx.font = `${Math.max(10, Math.floor(cell*0.32))}px system-ui, sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      for(let i=0;i<N;i++){
+        const cx = left + i*cell; const cy = top + (N-1)*cell;
+        const label = String.fromCharCode(65 + i + (i>=8?1:0)); // 跳过 I
+        ctx.fillText(label, cx, top - cell*0.6);
+        ctx.fillText(label, cx, top + (N-1)*cell + cell*0.6);
+      }
+      for(let j=0;j<N;j++){
+        const cy = top + j*cell; const num = N - j;
+        ctx.fillText(num, left - cell*0.6, cy);
+        ctx.fillText(num, left + (N-1)*cell + cell*0.6, cy);
+      }
+
+      // 将点击映射参数挂到画布对象上，供 hit test 使用
+      canvas.__geom = { left, top, cell, size, margin };
+    }
+
+    function updatePanel(){
+      $turn.textContent = turn===1 ? '黑' : '白';
+      $turn.style.background = turn===1 ? '#111' : '#f0f0f0';
+      $turn.style.color = turn===1 ? '#eaeaea' : '#111';
+      $capB.textContent = String(captures[1]);
+      $capW.textContent = String(captures[2]);
+    }
+
+    // ---------- 输入 ----------
+    canvas.addEventListener('click', (e)=>{
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const x = (e.clientX - rect.left) * dpr;
+      const y = (e.clientY - rect.top) * dpr;
+      const g = canvas.__geom; if(!g) return;
+      const {left, top, cell} = g;
+      const gx = Math.round((x - left) / cell);
+      const gy = Math.round((y - top) / cell);
+      const cx = left + gx*cell, cy = top + gy*cell;
+      const dist = Math.hypot(x-cx, y-cy);
+      if(!inBoard(gx,gy)) return;
+      if(dist > cell*0.45){ return; } // 点击过远，不算在交叉点
+      playMove(gx,gy);
+    });
+
+    // 快捷键
+    window.addEventListener('keydown', (e)=>{
+      if(e.key==='u' || e.key==='U') { undoOnce(); }
+      if(e.key==='p' || e.key==='P') { playPass(); }
+      if(e.key==='n' || e.key==='N') { newGame(parseInt($size.value,10)); }
+    });
+
+    // 控件
+    $size.addEventListener('change', ()=> newGame(parseInt($size.value,10)) );
+    $new.addEventListener('click', ()=> newGame(parseInt($size.value,10)) );
+    $pass.addEventListener('click', ()=> playPass());
+    $undo.addEventListener('click', ()=> undoOnce());
+    $clear.addEventListener('click', ()=> resetAll(N));
+
+    // ---------- 启动 ----------
+    newGame(N);
+    resizeCanvas();
+  </script>
+</body>
+</html>
